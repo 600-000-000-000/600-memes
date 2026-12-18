@@ -9,29 +9,34 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Python runtime
-FROM python:3.12-slim AS runtime
+# Stage 2: Build Rust backend
+FROM rust:1-slim-trixie AS backend-builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Cache dependencies separately from sources.
+COPY backend/Cargo.toml backend/Cargo.lock ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
+
+COPY backend/src ./src
+RUN touch src/main.rs && cargo build --release --locked
+
+# Stage 3: Runtime
+FROM debian:trixie-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY backend/pyproject.toml backend/uv.lock ./
-RUN uv sync --frozen --no-dev
-
-ENV PATH="/app/.venv/bin:$PATH"
-
-COPY backend/ .
 COPY nostr.json members.json /app/
 RUN curl -sf --max-time 10 https://600.wtf/.well-known/nostr.json -o /app/nostr.json || echo "Using local nostr.json" && \
     curl -sf --max-time 10 https://600.wtf/members.json -o /app/members.json   || echo "Using local members.json"
+
+COPY --from=backend-builder /build/target/release/memes-600-wtf /usr/local/bin/memes-600-wtf
 COPY --from=frontend-builder /build/dist /app/static
 
 RUN mkdir -p /app/uploads
 
 EXPOSE 8000
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", \
-     "--proxy-headers", "--forwarded-allow-ips=*"]
+CMD ["memes-600-wtf"]

@@ -9,7 +9,7 @@ Uploads require a [NIP-07](https://github.com/nostr-protocol/nips/blob/master/07
 ## Stack
 
 - **Frontend** — SolidJS + Vite
-- **Backend** — Python FastAPI, `coincurve` for Schnorr verification
+- **Backend** — Rust (axum), `k256` for BIP-340 Schnorr verification, `image` + `ffmpeg` for thumbnails
 - **Auth** — NIP-98 HTTP Auth (kind 27235), members from `nostr.json`
 
 ## Build & run
@@ -21,11 +21,30 @@ make run
 
 Runs on port `8000`. Uploads are persisted in `./uploads/`.
 
+## Release (GHCR)
+
+Pushing a `v*` tag runs `cargo audit` and then publishes `ghcr.io/<owner>/<repo>` (tags: version, `major.minor`, `sha-…`, `latest`):
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0
+docker pull ghcr.io/<owner>/<repo>:latest
+```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, tests and `cargo audit` on every push/PR and weekly.
+
+## Checks
+
+```bash
+make test    # fmt + clippy + tests
+make audit   # cargo audit (RustSec advisories)
+```
+
 ## Local dev
 
 ```bash
-# Backend
-cd backend && uv sync && uvicorn main:app --reload --port 8000
+# Backend (paths default to /app/...; override for local dev)
+cd backend && UPLOADS_DIR=../uploads STATIC_DIR=../frontend/dist \
+  NOSTR_JSON=../nostr.json MEMBERS_JSON=../members.json cargo run
 
 # Frontend (separate terminal)
 cd frontend && npm install && npm run dev   # :5173, proxies /api → :8000

@@ -7,3 +7,4 @@ uploads/*
 .env
 members.json
 nostr.json
+backend/target/

@@ -1,4 +1,4 @@
-.PHONY: build run
+.PHONY: build run test audit
 
 IMAGE_NAME = 600-memes
 CONTAINER_NAME = 600-memes
@@ -16,3 +16,9 @@ run:
 		-v $(PWD)/uploads:/app/uploads \
 		$(IMAGE_NAME)
 	@echo "Container $(CONTAINER_NAME) is running at http://localhost:$(PORT)"
+
+test:
+	cd backend && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+
+audit:
+	cd backend && cargo audit -D warnings
