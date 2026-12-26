@@ -2,6 +2,7 @@
 //! `Authorization: Nostr <base64(event json)>`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -13,8 +14,48 @@ use crate::error::ApiError;
 
 const NIP98_KIND: i64 = 27235;
 const MAX_CLOCK_SKEW_SECS: i64 = 60;
+/// Upper bound on remembered event ids (only members' accepted events count).
+const MAX_SEEN_EVENTS: usize = 10_000;
+
+/// Ids of accepted events, kept in memory until their timestamp leaves the
+/// clock-skew window, so that each signed event works only once.
+#[derive(Default)]
+pub struct SeenEvents(Mutex<HashMap<String, i64>>);
+
+impl SeenEvents {
+    /// Marks `id` as used, refusing it if it already was. `clock` is read under
+    /// the lock, so an id cannot be dropped and then accepted again by a
+    /// request that checked its timestamp a moment earlier.
+    fn consume(
+        &self,
+        id: &str,
+        created_at: i64,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<(), ApiError> {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = clock();
+        seen.retain(|_, expires_at| *expires_at >= now);
+
+        // The last second at which the timestamp check still accepts the event.
+        let expires_at = created_at.saturating_add(MAX_CLOCK_SKEW_SECS);
+        if expires_at < now {
+            return Err(unauthorized("Event timestamp expired (>60s)"));
+        }
+        if seen.contains_key(id) {
+            return Err(unauthorized("Auth event already used"));
+        }
+        // Fail closed: evicting a live id would make it replayable.
+        if seen.len() >= MAX_SEEN_EVENTS {
+            return Err(ApiError::new(503, "Too many requests, try again shortly"));
+        }
+        seen.insert(id.to_owned(), expires_at);
+        Ok(())
+    }
+}
 
 struct Event {
+    id: String,
+    created_at: i64,
     pubkey: String,
     tags: Value,
 }
@@ -123,6 +164,8 @@ fn parse_and_verify(authorization: &str) -> Result<Event, ApiError> {
     }
 
     Ok(Event {
+        id: id.to_owned(),
+        created_at,
         pubkey: pubkey.to_owned(),
         tags: obj["tags"].clone(),
     })
@@ -168,29 +211,36 @@ fn member_pubkey(event: &Event, members: &HashSet<String>) -> Result<String, Api
     Ok(pubkey)
 }
 
-/// Validates a NIP-98 upload: URL, POST method, payload hash and membership.
+/// Validates a NIP-98 upload: URL, POST method, payload hash, membership and
+/// first use.
 pub fn validate_upload(
     authorization: &str,
     expected_url: &str,
     file_bytes: &[u8],
     members: &HashSet<String>,
+    seen: &SeenEvents,
 ) -> Result<String, ApiError> {
     let (event, tags) = check_common(authorization, expected_url, "POST")?;
     let file_sha256 = hex::encode(Sha256::digest(file_bytes));
     if tags.get("payload") != Some(&file_sha256) {
         return Err(unauthorized("Payload SHA256 mismatch"));
     }
-    member_pubkey(&event, members)
+    let pubkey = member_pubkey(&event, members)?;
+    seen.consume(&event.id, event.created_at, now_secs)?;
+    Ok(pubkey)
 }
 
-/// Validates a NIP-98 delete: URL, DELETE method and membership.
+/// Validates a NIP-98 delete: URL, DELETE method, membership and first use.
 pub fn validate_delete(
     authorization: &str,
     expected_url: &str,
     members: &HashSet<String>,
+    seen: &SeenEvents,
 ) -> Result<String, ApiError> {
     let (event, _) = check_common(authorization, expected_url, "DELETE")?;
-    member_pubkey(&event, members)
+    let pubkey = member_pubkey(&event, members)?;
+    seen.consume(&event.id, event.created_at, now_secs)?;
+    Ok(pubkey)
 }
 
 /// Signs real NIP-98 events for tests.
@@ -259,34 +309,40 @@ mod tests {
         let tags = serde_json::json!([["u", url], ["method", "post"], ["payload", payload]]);
         let (auth, pk) = signed_auth(&k, tags.clone(), now_secs());
         let members: HashSet<String> = [pk.clone()].into();
+        let seen = SeenEvents::default();
 
-        assert_eq!(validate_upload(&auth, url, body, &members).unwrap(), pk);
         assert_eq!(
-            validate_upload(&auth, url, b"other", &members)
+            validate_upload(&auth, url, body, &members, &seen).unwrap(),
+            pk
+        );
+        assert_eq!(
+            validate_upload(&auth, url, b"other", &members, &seen)
                 .unwrap_err()
                 .detail,
             "Payload SHA256 mismatch"
         );
         assert_eq!(
-            validate_upload(&auth, "http://x/api/upload", body, &members)
+            validate_upload(&auth, "http://x/api/upload", body, &members, &seen)
                 .unwrap_err()
                 .detail,
             "URL mismatch in auth event"
         );
         assert_eq!(
-            validate_upload(&auth, url, body, &HashSet::new())
+            validate_upload(&auth, url, body, &HashSet::new(), &seen)
                 .unwrap_err()
                 .status,
             403
         );
         assert_eq!(
-            validate_delete(&auth, url, &members).unwrap_err().detail,
+            validate_delete(&auth, url, &members, &seen)
+                .unwrap_err()
+                .detail,
             "Method mismatch in auth event"
         );
 
         let (old, _) = signed_auth(&k, tags, now_secs() - 120);
         assert_eq!(
-            validate_upload(&old, url, body, &members)
+            validate_upload(&old, url, body, &members, &seen)
                 .unwrap_err()
                 .detail,
             "Event timestamp expired (>60s)"
@@ -308,17 +364,97 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(v.to_string())
         );
         assert_eq!(
-            validate_upload(&bad, url, body, &members)
+            validate_upload(&bad, url, body, &members, &seen)
                 .unwrap_err()
                 .detail,
             "Invalid Nostr signature"
         );
 
         assert_eq!(
-            validate_upload("Bearer x", url, body, &members)
+            validate_upload("Bearer x", url, body, &members, &seen)
                 .unwrap_err()
                 .detail,
             "Missing Nostr auth header"
         );
+    }
+
+    #[test]
+    fn upload_header_works_once() {
+        let url = "http://localhost:8000/api/upload";
+        let body = b"hello";
+        let payload = hex::encode(Sha256::digest(body));
+        let tags = serde_json::json!([["u", url], ["method", "POST"], ["payload", payload]]);
+        let (auth, pk) = signed_auth(&key(), tags, now_secs());
+        let members: HashSet<String> = [pk].into();
+        let seen = SeenEvents::default();
+
+        // A rejected request does not use up the event.
+        assert!(validate_upload(&auth, url, b"other", &members, &seen).is_err());
+        assert!(validate_upload(&auth, url, body, &HashSet::new(), &seen).is_err());
+
+        assert!(validate_upload(&auth, url, body, &members, &seen).is_ok());
+        let err = validate_upload(&auth, url, body, &members, &seen).unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (401, "Auth event already used")
+        );
+    }
+
+    #[test]
+    fn delete_header_works_once() {
+        let url = "http://localhost:8000/api/memes/a.png";
+        let tags = serde_json::json!([["u", url], ["method", "DELETE"]]);
+        let (auth, pk) = signed_auth(&key(), tags, now_secs());
+        let members: HashSet<String> = [pk].into();
+        let seen = SeenEvents::default();
+
+        assert!(validate_delete(&auth, url, &members, &seen).is_ok());
+        let err = validate_delete(&auth, url, &members, &seen).unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (401, "Auth event already used")
+        );
+    }
+
+    #[test]
+    fn seen_ids_are_dropped_after_the_skew_window() {
+        let seen = SeenEvents::default();
+        let len = || seen.0.lock().unwrap().len();
+        let last = 1000 + MAX_CLOCK_SKEW_SECS;
+
+        seen.consume("a", 1000, || 1000).unwrap();
+        assert_eq!(
+            seen.consume("a", 1000, || last).unwrap_err().detail,
+            "Auth event already used"
+        );
+        assert_eq!(len(), 1);
+
+        // Past the window the id is forgotten, and the event is still refused.
+        assert_eq!(
+            seen.consume("a", 1000, || last + 1).unwrap_err().detail,
+            "Event timestamp expired (>60s)"
+        );
+        assert_eq!(len(), 0);
+
+        // An event dated in the future is remembered for as long as it is valid.
+        seen.consume("b", last, || 1000).unwrap();
+        assert!(
+            seen.consume("b", last, || last + MAX_CLOCK_SKEW_SECS)
+                .is_err()
+        );
+        assert_eq!(len(), 1);
+    }
+
+    #[test]
+    fn seen_ids_are_bounded() {
+        let seen = SeenEvents::default();
+        for i in 0..MAX_SEEN_EVENTS {
+            seen.consume(&i.to_string(), 1000, || 1000).unwrap();
+        }
+        assert_eq!(seen.consume("new", 1000, || 1000).unwrap_err().status, 503);
+        // Live ids are not evicted to make room.
+        assert_eq!(seen.consume("0", 1000, || 1000).unwrap_err().status, 401);
+        // Expiry frees the space again.
+        seen.consume("new", 2000, || 2000).unwrap();
     }
 }
