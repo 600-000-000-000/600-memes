@@ -1,11 +1,15 @@
 //! Meme metadata (`memes.json`), uploaded files and thumbnails.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, Frame, ImageReader};
+use image::{
+    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageError, ImageReader, Limits, Rgba,
+    RgbaImage,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -140,28 +144,126 @@ pub fn thumb_filename(filename: &str, mime: &str) -> String {
     format!("{}_thumb.{ext}", stem(filename))
 }
 
-fn thumb_gif(src: &Path, dst: &Path) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let decoder = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(src)?))?;
-    let frames = decoder.into_frames().collect_frames()?;
-    if frames.is_empty() {
-        return Ok(false);
+/// Bounds on what thumbnailing a GIF may cost. A tiny, highly compressible file
+/// can describe gigabytes of pixels.
+#[derive(Clone, Copy)]
+struct GifCaps {
+    /// Largest canvas that is decoded at all; bounds memory.
+    canvas_pixels: u64,
+    /// Canvas size times frame count up to which the thumbnail is animated;
+    /// bounds the time spent.
+    total_pixels: u64,
+}
+
+const GIF_CAPS: GifCaps = GifCaps {
+    canvas_pixels: 4096 * 4096,
+    total_pixels: 500_000_000,
+};
+
+enum GifOutcome {
+    Written,
+    NoFrames,
+    OverCap,
+}
+
+type ThumbError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Writes an animated thumbnail, or a still one if the GIF exceeds `caps`.
+fn thumb_gif(src: &Path, dst: &Path, caps: GifCaps) -> Result<bool, ThumbError> {
+    // Frames are written as they are decoded, so go through a temporary file to
+    // never leave a partial thumbnail behind.
+    let tmp = dst.with_extension("gif.tmp");
+    let res = (|| -> Result<bool, ThumbError> {
+        let mut outcome = encode_gif_thumb(src, &tmp, caps, false)?;
+        if matches!(outcome, GifOutcome::OverCap) {
+            outcome = encode_gif_thumb(src, &tmp, caps, true)?;
+        }
+        match outcome {
+            GifOutcome::Written => {}
+            GifOutcome::NoFrames => return Ok(false),
+            // Not even the first frame fits the caps.
+            GifOutcome::OverCap => write_gif_placeholder(src, &tmp)?,
+        }
+        std::fs::rename(&tmp, dst)?;
+        Ok(true)
+    })();
+    if !matches!(res, Ok(true)) {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let resized = frames.into_iter().map(|f| {
-        let delay = f.delay();
-        let buf = f.into_buffer();
-        let (w, h) = fit(buf.width(), buf.height());
-        let buf = if (w, h) == buf.dimensions() {
-            buf
-        } else {
-            image::imageops::resize(&buf, w, h, FilterType::Lanczos3)
-        };
-        Frame::from_parts(buf, 0, 0, delay)
-    });
-    let mut enc =
-        GifEncoder::new_with_speed(std::io::BufWriter::new(std::fs::File::create(dst)?), 10);
-    enc.set_repeat(Repeat::Infinite)?;
-    enc.encode_frames(resized)?;
-    Ok(true)
+    res
+}
+
+/// Streams `src` into a thumbnail at `dst`, holding one frame at a time.
+fn encode_gif_thumb(
+    src: &Path,
+    dst: &Path,
+    caps: GifCaps,
+    first_frame_only: bool,
+) -> Result<GifOutcome, ThumbError> {
+    let mut decoder = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(src)?))?;
+    let (width, height) = decoder.dimensions();
+    let canvas = u64::from(width) * u64::from(height);
+    if canvas > caps.canvas_pixels {
+        return Ok(GifOutcome::OverCap);
+    }
+    // The decoder needs up to three RGBA buffers: previous, raw and composited
+    // frame. This also rejects frames far larger than the canvas.
+    let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(caps.canvas_pixels.saturating_mul(3 * 4));
+    decoder.set_limits(limits)?;
+
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dst)?);
+    let mut total = 0u64;
+    {
+        let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+        enc.set_repeat(Repeat::Infinite)?;
+        for frame in decoder.into_frames() {
+            let frame = match frame {
+                Ok(f) => f,
+                Err(ImageError::Limits(_)) => return Ok(GifOutcome::OverCap),
+                Err(e) => return Err(e.into()),
+            };
+            total = total.saturating_add(canvas);
+            if !first_frame_only && total > caps.total_pixels {
+                return Ok(GifOutcome::OverCap);
+            }
+            enc.encode_frame(resize_frame(frame))?;
+            if first_frame_only {
+                break;
+            }
+        }
+    }
+    // Dropping the encoder wrote the GIF trailer.
+    out.flush()?;
+    Ok(if total == 0 {
+        GifOutcome::NoFrames
+    } else {
+        GifOutcome::Written
+    })
+}
+
+fn resize_frame(frame: Frame) -> Frame {
+    let delay = frame.delay();
+    let buf = frame.into_buffer();
+    let (w, h) = fit(buf.width(), buf.height());
+    let buf = if (w, h) == buf.dimensions() {
+        buf
+    } else {
+        image::imageops::resize(&buf, w, h, FilterType::Lanczos3)
+    };
+    Frame::from_parts(buf, 0, 0, delay)
+}
+
+/// A plain grey thumbnail with the aspect ratio of `src`, read from its header.
+fn write_gif_placeholder(src: &Path, dst: &Path) -> Result<(), ThumbError> {
+    let decoder = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(src)?))?;
+    let (width, height) = decoder.dimensions();
+    let (w, h) = fit(width.max(1), height.max(1));
+    let grey = RgbaImage::from_pixel(w, h, Rgba([128, 128, 128, 255]));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dst)?);
+    GifEncoder::new_with_speed(&mut out, 10).encode_frame(Frame::new(grey))?;
+    out.flush()?;
+    Ok(())
 }
 
 fn thumb_still(src: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -325,7 +427,7 @@ impl Storage {
         let (s, d) = (src.clone(), dst.clone());
         let res = tokio::task::spawn_blocking(move || {
             if is_gif {
-                thumb_gif(&s, &d)
+                thumb_gif(&s, &d, GIF_CAPS)
             } else {
                 thumb_still(&s, &d).map(|_| true)
             }
@@ -489,5 +591,64 @@ mod tests {
         assert_eq!(fit(100, 50), (100, 50));
         assert_eq!(fit(1200, 600), (600, 300));
         assert_eq!(fit(300, 1800), (100, 600));
+    }
+
+    /// Writes a GIF of `frames` distinct frames to `path`.
+    fn write_gif(path: &Path, w: u32, h: u32, frames: u8) {
+        let mut enc = GifEncoder::new(std::fs::File::create(path).unwrap());
+        for i in 0..frames {
+            let buf = RgbaImage::from_pixel(w, h, Rgba([i * 40, 0, 0, 255]));
+            enc.encode_frame(Frame::new(buf)).unwrap();
+        }
+    }
+
+    fn read_gif(path: &Path) -> Vec<Frame> {
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let decoder = GifDecoder::new(file).unwrap();
+        decoder.into_frames().collect_frames().unwrap()
+    }
+
+    /// Thumbnails a fresh GIF and returns the thumbnail's frames.
+    fn gif_thumb(w: u32, h: u32, frames: u8, caps: GifCaps) -> Vec<Frame> {
+        let dir = std::env::temp_dir().join(format!("memes-gif-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("a.gif"), dir.join("a_thumb.gif"));
+        write_gif(&src, w, h, frames);
+        assert!(thumb_gif(&src, &dst, caps).unwrap());
+        let thumb = read_gif(&dst);
+        // Only the source and the thumbnail: no temporary file left over.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+        thumb
+    }
+
+    #[test]
+    fn gif_thumbnail_stays_animated() {
+        let thumb = gif_thumb(1200, 600, 5, GIF_CAPS);
+        assert_eq!(thumb.len(), 5);
+        assert_eq!(thumb[0].buffer().dimensions(), (600, 300));
+    }
+
+    #[test]
+    fn gif_over_total_cap_gets_first_frame() {
+        let caps = GifCaps {
+            canvas_pixels: 64,
+            total_pixels: 3 * 64,
+        };
+        assert_eq!(gif_thumb(8, 8, 3, caps).len(), 3);
+        let thumb = gif_thumb(8, 8, 4, caps);
+        assert_eq!(thumb.len(), 1);
+        assert_eq!(thumb[0].buffer().get_pixel(0, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn gif_over_canvas_cap_gets_placeholder() {
+        let caps = GifCaps {
+            canvas_pixels: 63,
+            total_pixels: 1000,
+        };
+        let thumb = gif_thumb(8, 8, 3, caps);
+        assert_eq!(thumb.len(), 1);
+        assert_eq!(thumb[0].buffer().get_pixel(0, 0).0, [128, 128, 128, 255]);
     }
 }
