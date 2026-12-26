@@ -89,7 +89,7 @@ async fn upload_meme(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| ApiError::new(400, e.body_text()))?
+        .map_err(|e| ApiError::new(e.status().as_u16(), e.body_text()))?
     {
         if field.name() != Some("file") {
             continue;

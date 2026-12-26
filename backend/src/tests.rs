@@ -263,13 +263,31 @@ async fn oversize_upload_is_refused() {
     let (status, body) = app.upload(&app.alice, "big.png", "image/png", &big).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
 
-    // Over the request body limit too. The status depends on where the multipart
-    // parser hits the limit (currently 400 here), so only require a refusal.
+    // Over the request body limit too: caught by the multipart parser.
     let huge = vec![0; MAX_FILE_SIZE + 2 * 1024 * 1024];
     let (status, body) = app.upload(&app.alice, "big.png", "image/png", &huge).await;
-    assert!(status.is_client_error(), "{status}: {body}");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
     assert_eq!(body["detail"], "Request payload is too large");
 
+    assert_nothing_stored(&app).await;
+}
+
+#[tokio::test]
+async fn malformed_multipart_upload_is_refused() {
+    let app = TestApp::new().await;
+    // The body ends in the middle of the part headers.
+    let body = format!("--{BOUNDARY}\r\nContent-Disposition: form-data");
+    let request = Request::post("/api/upload")
+        .header("host", HOST)
+        .header("authorization", app.alice.auth("POST", "/api/upload", None))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let (status, body) = app.send(request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_nothing_stored(&app).await;
 }
 
