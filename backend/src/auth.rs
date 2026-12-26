@@ -193,12 +193,14 @@ pub fn validate_delete(
     member_pubkey(&event, members)
 }
 
+/// Signs real NIP-98 events for tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_util {
     use super::*;
     use k256::schnorr::SigningKey;
 
-    fn signed_auth(key: &SigningKey, tags: Value, created_at: i64) -> (String, String) {
+    /// Returns `(Authorization header value, hex pubkey)`.
+    pub(crate) fn signed_auth(key: &SigningKey, tags: Value, created_at: i64) -> (String, String) {
         let pubkey = hex::encode(key.verifying_key().to_bytes());
         let mut obj = serde_json::Map::new();
         obj.insert("pubkey".into(), pubkey.clone().into());
@@ -221,6 +223,13 @@ mod tests {
             pubkey,
         )
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::signed_auth;
+    use super::*;
+    use k256::schnorr::SigningKey;
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[7u8; 32].into()).unwrap()
