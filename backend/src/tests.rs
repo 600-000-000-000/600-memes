@@ -235,6 +235,25 @@ async fn member_upload_shows_up_in_list() {
 }
 
 #[tokio::test]
+async fn upload_extension_comes_from_mime_type_not_client_filename() {
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .upload(&app.alice, "evil.html", "image/png", &png())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let filename = body["filename"].as_str().unwrap();
+    assert!(filename.ends_with(".png"), "{filename}");
+
+    let request = Request::get(format!("/uploads/{filename}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+}
+
+#[tokio::test]
 async fn non_member_upload_is_forbidden() {
     let app = TestApp::new().await;
     let (status, body) = app

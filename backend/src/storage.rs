@@ -378,26 +378,9 @@ impl Storage {
     }
 
     /// Writes the file under a generated safe name; returns `(filename, url)`.
-    pub async fn save_upload(
-        &self,
-        bytes: &[u8],
-        original_name: &str,
-        mime: &str,
-    ) -> std::io::Result<(String, String)> {
-        let raw_ext = Path::new(original_name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let clean: String = raw_ext
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            .collect();
-        let ext = if clean.is_empty() {
-            mime_ext(mime).to_owned()
-        } else {
-            format!(".{clean}")
-        };
+    pub async fn save_upload(&self, bytes: &[u8], mime: &str) -> std::io::Result<(String, String)> {
+        // Never the client's filename: `ServeDir` picks the Content-Type from the extension.
+        let ext = mime_ext(mime);
         let sha = hex::encode(Sha256::digest(bytes));
         let id = uuid::Uuid::new_v4().simple().to_string();
         let filename = format!("{}_{}{ext}", &sha[..12], &id[..8]);
