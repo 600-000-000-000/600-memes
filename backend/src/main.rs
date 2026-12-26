@@ -1,5 +1,6 @@
 mod auth;
 mod error;
+mod health;
 mod members;
 mod storage;
 
@@ -271,6 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let mut app = Router::new()
+        .route("/healthz", get(health::healthz))
         .route("/api/memes", get(list_memes))
         .route(
             "/api/upload",
