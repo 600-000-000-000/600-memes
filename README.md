@@ -21,6 +21,10 @@ make run
 
 Runs on port `8000`. Uploads are persisted in `./uploads/`.
 
+## Health check
+
+`GET /healthz` (no auth) returns `200 ok` when `UPLOADS_DIR` is writable and at least one member pubkey is loaded, otherwise `503` with a short reason (`uploads dir not writable` or `no members loaded`).
+
 ## Release (GHCR)
 
 Pushing a `v*` tag runs `cargo audit` and then publishes `ghcr.io/<owner>/<repo>` (tags: version, `major.minor`, `sha-…`, `latest`):
