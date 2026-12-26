@@ -24,6 +24,7 @@ struct AppState {
     admin_pubkey: Option<String>,
     storage: Storage,
     static_dir: PathBuf,
+    seen_events: auth::SeenEvents,
 }
 
 type AppResult<T> = Result<T, ApiError>;
@@ -112,7 +113,13 @@ async fn upload_meme(
         .map_err(|e| ApiError::new(415, e))?;
 
     let expected_url = format!("{}/api/upload", base_url(&headers));
-    let pubkey = auth::validate_upload(authorization, &expected_url, &bytes, &st.members.pubkeys)?;
+    let pubkey = auth::validate_upload(
+        authorization,
+        &expected_url,
+        &bytes,
+        &st.members.pubkeys,
+        &st.seen_events,
+    )?;
     let name = st.members.names.get(&pubkey).map(String::as_str);
     let avatar = st.members.avatars.get(&pubkey).map(String::as_str);
 
@@ -202,7 +209,12 @@ async fn delete_meme(
 ) -> AppResult<Json<Value>> {
     let authorization = authorization(&headers)?;
     let expected_url = format!("{}/api/memes/{filename}", base_url(&headers));
-    let pubkey = auth::validate_delete(authorization, &expected_url, &st.members.pubkeys)?;
+    let pubkey = auth::validate_delete(
+        authorization,
+        &expected_url,
+        &st.members.pubkeys,
+        &st.seen_events,
+    )?;
 
     let meme = st
         .storage
@@ -268,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_pubkey,
         storage,
         static_dir: static_dir.clone(),
+        seen_events: auth::SeenEvents::default(),
     });
 
     let mut app = Router::new()

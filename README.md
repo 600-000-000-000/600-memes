@@ -4,7 +4,7 @@ Meme board for the [600.wtf](https://600.wtf) Nostr community. Members can uploa
 
 ## Auth
 
-Uploads require a [NIP-07](https://github.com/nostr-protocol/nips/blob/master/07.md) browser extension (Alby, nos2x). The server validates a [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) signed event and checks the uploader's pubkey against `nostr.json`.
+Uploads require a [NIP-07](https://github.com/nostr-protocol/nips/blob/master/07.md) browser extension (Alby, nos2x). The server validates a [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) signed event and checks the uploader's pubkey against `nostr.json`. Each signed event is accepted only once: the ids are remembered in memory until they expire (60s clock skew), so run a single replica.
 
 ## Stack
 
