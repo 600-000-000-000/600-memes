@@ -61,6 +61,7 @@ mod tests {
             admin_pubkey: None,
             storage: Storage::new(root.join("uploads")).unwrap(),
             static_dir: root.join("static"),
+            seen_events: Default::default(),
         })
     }
 
