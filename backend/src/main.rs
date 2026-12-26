@@ -10,12 +10,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeader;
 use tower_http::trace::TraceLayer;
 
 use error::ApiError;
@@ -126,14 +127,9 @@ async fn upload_meme(
     let name = st.members.names.get(&pubkey).map(String::as_str);
     let avatar = st.members.avatars.get(&pubkey).map(String::as_str);
 
-    let upload_name = if original_name.is_empty() {
-        "upload"
-    } else {
-        &original_name
-    };
     let (filename, url) = st
         .storage
-        .save_upload(&bytes, upload_name, &mime)
+        .save_upload(&bytes, &mime)
         .await
         .map_err(ApiError::internal)?;
     st.storage.generate_thumbnail(&filename, &mime).await;
@@ -276,7 +272,12 @@ async fn build_app(config: Config) -> std::io::Result<Router> {
     // Like the original lifespan hook: finish backfilling before accepting requests.
     storage.backfill_thumbnails().await;
 
-    let uploads = ServeDir::new(storage.uploads_dir());
+    // Uploads are user content: browsers must not sniff them into HTML.
+    let uploads = SetResponseHeader::overriding(
+        ServeDir::new(storage.uploads_dir()),
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     let state = Arc::new(AppState {
         members,
         admin_pubkey,

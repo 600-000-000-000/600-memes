@@ -14,7 +14,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "fs", "process", "sync", "signal", "time", "net"] }
-tower-http = { version = "0.7.1", features = ["fs", "trace", "limit"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace", "limit", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
