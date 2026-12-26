@@ -2,6 +2,8 @@ mod auth;
 mod error;
 mod members;
 mod storage;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -237,21 +239,22 @@ async fn delete_meme(
     Ok(Json(json!({ "deleted": filename })))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,tower_http=info".into()),
-        )
-        .init();
+struct Config {
+    uploads_dir: PathBuf,
+    static_dir: PathBuf,
+    nostr_json: PathBuf,
+    members_json: PathBuf,
+}
 
-    let uploads_dir = env_path("UPLOADS_DIR", "/app/uploads");
-    let static_dir = env_path("STATIC_DIR", "/app/static");
-    let members = Members::load(
-        &env_path("NOSTR_JSON", "/app/nostr.json"),
-        &env_path("MEMBERS_JSON", "/app/members.json"),
-    );
+/// Loads members and storage and wires up all routes.
+async fn build_app(config: Config) -> std::io::Result<Router> {
+    let Config {
+        uploads_dir,
+        static_dir,
+        nostr_json,
+        members_json,
+    } = config;
+    let members = Members::load(&nostr_json, &members_json);
     let admin_pubkey = members
         .names
         .iter()
@@ -283,7 +286,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if static_dir.exists() {
         app = app.fallback_service(ServeDir::new(&static_dir));
     }
-    let app = app.with_state(state).layer(TraceLayer::new_for_http());
+    Ok(app.with_state(state).layer(TraceLayer::new_for_http()))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,tower_http=info".into()),
+        )
+        .init();
+
+    let app = build_app(Config {
+        uploads_dir: env_path("UPLOADS_DIR", "/app/uploads"),
+        static_dir: env_path("STATIC_DIR", "/app/static"),
+        nostr_json: env_path("NOSTR_JSON", "/app/nostr.json"),
+        members_json: env_path("MEMBERS_JSON", "/app/members.json"),
+    })
+    .await?;
 
     let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
