@@ -373,3 +373,32 @@ async fn share_page_escapes_meme_fields() {
     let (status, _) = page("/m/missing.png").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn share_page_links_the_thumbnail_matching_the_type() {
+    let app = TestApp::with_memes(Some(json!([
+        { "filename": "moving.gif", "mime_type": "image/gif" },
+        { "filename": "still.png", "mime_type": "image/png" },
+        { "filename": "photo.jpg", "mime_type": "image/jpeg" },
+        { "filename": "clip.mp4", "mime_type": "video/mp4" },
+    ])))
+    .await;
+
+    for (filename, thumb) in [
+        ("moving.gif", "moving_thumb.gif"),
+        ("still.png", "still_thumb.jpg"),
+        ("photo.jpg", "photo_thumb.jpg"),
+        ("clip.mp4", "clip_thumb.jpg"),
+    ] {
+        let request = Request::get(format!("/m/{filename}"))
+            .header("host", HOST)
+            .body(Body::empty())
+            .unwrap();
+        let (status, html) = app.send(request).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let url = format!("content=\"http://memes.test/uploads/{thumb}\"");
+        for tag in ["property=\"og:image\"", "name=\"twitter:image\""] {
+            assert!(html.contains(&format!("<meta {tag} {url} />")), "{html}");
+        }
+    }
+}

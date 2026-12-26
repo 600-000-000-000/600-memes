@@ -20,7 +20,7 @@ use tower_http::trace::TraceLayer;
 
 use error::ApiError;
 use members::Members;
-use storage::{MAX_FILE_SIZE, Storage};
+use storage::{MAX_FILE_SIZE, Storage, thumb_filename};
 
 struct AppState {
     members: Members,
@@ -168,11 +168,9 @@ async fn meme_og_page(
         .ok_or_else(|| ApiError::not_found("Meme"))?;
 
     let base = base_url(&headers);
-    let stem = std::path::Path::new(&filename)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&filename);
-    let og_image = html_escape(&format!("{base}/uploads/{stem}_thumb.jpg"));
+    let mime = meme.get("mime_type").and_then(Value::as_str).unwrap_or("");
+    let thumb = thumb_filename(&filename, mime);
+    let og_image = html_escape(&format!("{base}/uploads/{thumb}"));
     let og_url = html_escape(&format!("{base}/m/{filename}"));
     let uploader = meme
         .get("uploader_name")

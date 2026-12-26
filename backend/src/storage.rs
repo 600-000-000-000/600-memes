@@ -134,6 +134,12 @@ fn fit(w: u32, h: u32) -> (u32, u32) {
     )
 }
 
+/// Name of the thumbnail of `filename`: GIFs keep their format, the rest become JPEG.
+pub fn thumb_filename(filename: &str, mime: &str) -> String {
+    let ext = if mime == "image/gif" { "gif" } else { "jpg" };
+    format!("{}_thumb.{ext}", stem(filename))
+}
+
 fn thumb_gif(src: &Path, dst: &Path) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let decoder = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(src)?))?;
     let frames = decoder.into_frames().collect_frames()?;
@@ -222,9 +228,7 @@ impl Storage {
     }
 
     fn thumb_path(&self, filename: &str, mime: &str) -> PathBuf {
-        let ext = if mime == "image/gif" { "gif" } else { "jpg" };
-        self.uploads_dir
-            .join(format!("{}_thumb.{ext}", stem(filename)))
+        self.uploads_dir.join(thumb_filename(filename, mime))
     }
 
     fn safe_path(&self, filename: &str) -> Result<PathBuf, String> {
